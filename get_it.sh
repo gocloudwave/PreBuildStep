@@ -19,8 +19,10 @@ CLONE_REPO_DEST="/opt/clone_repo.sh"
 log() { echo "[$(date '+%F %T')] $*"; }
 
 TOKEN_FILE=""
+HDR_FILE=""
 drop_token_file() { [ -n "$TOKEN_FILE" ] && rm -f -- "$TOKEN_FILE"; TOKEN_FILE=""; return 0; }
-trap 'rc=$?; drop_token_file; [ $rc -ne 0 ] && log "ABORTED (exit $rc) at line $LINENO — nothing further was run."; exit $rc' EXIT
+trap_cleanup() { drop_token_file; [ -n "$HDR_FILE" ] && rm -f -- "$HDR_FILE"; HDR_FILE=""; return 0; }
+trap 'rc=$?; trap_cleanup; [ $rc -ne 0 ] && log "ABORTED (exit $rc) at line $LINENO — nothing further was run."; exit $rc' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
@@ -62,6 +64,17 @@ read_masked_token() {
     printf -v "$__var" '%s' "$token"
 }
 
+# The token reaches curl through a header file only this user can read (in memory-backed /dev/shm
+# where there is one), removed right after use and by the exit trap on any stop. Never on curl's
+# (or sudo's) command line: any local user can read a command line, and sudo logs it.
+# Usage: auth_header_file <scheme>   prints the file's path.
+auth_header_file() {
+    local f
+    f=$(umask 077; mktemp -p /dev/shm .get_it.XXXXXXXX 2>/dev/null || mktemp)
+    printf 'Authorization: %s %s\n' "$1" "$GITHUB_TOKEN" > "$f"
+    printf '%s' "$f"
+}
+
 github_token_validate_pull_user() {
     log "Validating GitHub token and fetching user info..."
 
@@ -72,8 +85,10 @@ github_token_validate_pull_user() {
 
     local body_file http_code
     body_file="$(mktemp)"
+    HDR_FILE=$(auth_header_file Bearer)    # the global, so the exit trap removes it on any stop
     http_code=$(curl -sS -o "$body_file" -w '%{http_code}' \
-        -H "Authorization: Bearer $GITHUB_TOKEN" "$GITHUB_API_USER" || echo "000")
+        -H @"$HDR_FILE" "$GITHUB_API_USER" || echo "000")
+    rm -f -- "$HDR_FILE"; HDR_FILE=""
 
     if [ "$http_code" != "200" ]; then
         log "ERROR: GitHub token validation failed (HTTP $http_code)."
@@ -155,9 +170,11 @@ fi
 
 # Download straight to /opt as root.
 log "Downloading clone_repo.sh to ${CLONE_REPO_DEST} ..."
-$SUDO curl -sS -f -o "$CLONE_REPO_DEST" \
-    -H "Authorization: token $GITHUB_TOKEN" \
-    "$GITHUB_REPO_URL" || { log "ERROR: failed to download clone_repo.sh."; exit 1; }
+HDR_FILE=$(auth_header_file token)
+if ! $SUDO curl -sS -f -o "$CLONE_REPO_DEST" -H @"$HDR_FILE" "$GITHUB_REPO_URL"; then
+    log "ERROR: failed to download clone_repo.sh."; exit 1    # the exit trap removes the header file
+fi
+rm -f -- "$HDR_FILE"; HDR_FILE=""
 $SUDO chmod 0700 "$CLONE_REPO_DEST"
 
 [ -s "$CLONE_REPO_DEST" ] || { log "ERROR: ${CLONE_REPO_DEST} is empty."; exit 1; }
